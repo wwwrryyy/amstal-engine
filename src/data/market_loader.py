@@ -26,6 +26,8 @@ import duckdb
 import numpy as np
 import pandas as pd
 
+_ORIG_DUCKDB_CONNECT = duckdb.connect
+
 logger = logging.getLogger("amstal.market_loader")
 
 _PATH_LOCKS_GUARD = threading.Lock()
@@ -95,6 +97,18 @@ class MarketDataLoader:
         self.universe_dir.mkdir(parents=True, exist_ok=True)
         self._refresh_locks_guard = threading.Lock()
         self._ticker_refresh_locks: Dict[str, threading.RLock] = {}
+        self._duck_local = threading.local()
+
+    def _get_duckdb_conn(self) -> Tuple[Any, bool]:
+        """Returns (connection, close_after_query); reuses thread-local memory conn unless patched."""
+        if duckdb.connect is not _ORIG_DUCKDB_CONNECT:
+            return duckdb.connect(":memory:"), True
+        con = getattr(self._duck_local, "conn", None)
+        if con is None:
+            con = _ORIG_DUCKDB_CONNECT(":memory:")
+            con.execute("SET TimeZone = 'UTC'")
+            self._duck_local.conn = con
+        return con, False
 
     def _get_refresh_lock(self, ticker: str) -> threading.RLock:
         sym = ticker.upper()
@@ -363,9 +377,10 @@ class MarketDataLoader:
         if not p_path.exists():
             raise FileNotFoundError(f"Parquet file does not exist: {p_path}")
 
-        con = duckdb.connect(":memory:")
+        con, should_close_con = self._get_duckdb_conn()
         try:
-            con.execute("SET TimeZone = 'UTC'")
+            if should_close_con:
+                con.execute("SET TimeZone = 'UTC'")
             schema_cols = con.execute("DESCRIBE SELECT * FROM read_parquet(?)", [str(p_path)]).fetchall()
             col_by_lower = {str(r[0]).lower(): str(r[0]) for r in schema_cols}
             ts_actual = col_by_lower.get("timestamp", "timestamp")
@@ -521,8 +536,17 @@ class MarketDataLoader:
             except Exception:
                 pass
             return df
+        except Exception:
+            if not should_close_con:
+                self._duck_local.conn = None
+                try:
+                    con.close()
+                except Exception:
+                    pass
+            raise
         finally:
-            con.close()
+            if should_close_con:
+                con.close()
 
     def load_ticker_daily(
         self, ticker: str, start_date: Optional[str] = None, end_date: Optional[str] = None

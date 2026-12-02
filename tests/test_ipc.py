@@ -988,6 +988,543 @@ def test_missing_signal_has_no_fabricated_factors_and_ny_market_hours() -> None:
     assert is_us_equity_market_open(datetime.datetime(2026, 11, 14, 16, 0, tzinfo=datetime.timezone.utc)) is False
 
 
+def test_single_flight_dedup_and_swr_historical_prices(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    import time
+    import pandas as pd
+    from src.ipc.live_providers import LiveInferenceProvider
+    from src.ipc.ws_broadcaster import WebSocketBroadcaster
+
+    prov = LiveInferenceProvider(lakehouse_dir=tmp_path, enable_live_fetch=True)
+    idx = pd.bdate_range(end="2025-11-10", periods=10, name="timestamp")
+    df_stale = pd.DataFrame(
+        {
+            "open": [100.0 + i for i in range(10)],
+            "high": [101.0 + i for i in range(10)],
+            "low": [99.0 + i for i in range(10)],
+            "close": [100.5 + i for i in range(10)],
+            "volume": [100_000 for _ in range(10)],
+            "vwap": [100.2 + i for i in range(10)],
+        },
+        index=idx,
+    )
+    prov.market_loader.save_ticker_daily("SFLY", df_stale)
+    monkeypatch.setattr(prov.market_loader, "_latest_expected_trading_date", lambda: pd.Timestamp("2025-11-14"))
+
+    # 1. prefer_cached=True returns disk bars immediately with zero blocking network I/O and invokes on_stale once
+    monkeypatch.setattr(
+        prov.market_loader,
+        "refresh_ticker_daily",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("refresh_ticker_daily should not run synchronously")),
+    )
+    monkeypatch.setattr(
+        prov.market_loader,
+        "fetch_live_quote",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("fetch_live_quote should not run synchronously")),
+    )
+    stale_calls: list[tuple[str, str]] = []
+    swr_rows = prov.get_historical_prices(
+        "SFLY",
+        count=5,
+        interval="1d",
+        prefer_cached=True,
+        on_stale=lambda s, iv: stale_calls.append((s, iv)),
+    )
+    assert len(swr_rows) == 5
+    assert swr_rows[0]["date"] == "2025-11-10"
+    assert stale_calls == [("SFLY", "1d")]
+
+    # 2. Single-flight deduplication ensures concurrent threads share one daily/quote/intraday fetch
+    quote_calls = 0
+    refresh_calls = 0
+    intraday_calls = 0
+    count_lock = threading.Lock()
+    quote_barrier = threading.Event()
+
+    def slow_quote(sym: str):
+        nonlocal quote_calls
+        with count_lock:
+            quote_calls += 1
+        quote_barrier.wait(timeout=0.08)
+        return {
+            "ticker": sym,
+            "price": 115.25,
+            "open": 114.0,
+            "high": 116.0,
+            "low": 113.5,
+            "volume": 250_000,
+            "date": "2025-11-10",
+            "timestamp_ms": int(pd.Timestamp("2025-11-10 15:00:00", tz="America/New_York").timestamp() * 1000),
+            "observation_timestamp_ms": int(pd.Timestamp("2025-11-10 15:00:00", tz="America/New_York").timestamp() * 1000),
+        }
+
+    def slow_daily(sym: str, **kw):
+        nonlocal refresh_calls
+        with count_lock:
+            refresh_calls += 1
+        time.sleep(0.04)
+        idx_new = pd.bdate_range(end="2025-11-14", periods=14, name="timestamp")
+        df_fresh = pd.DataFrame(
+            {
+                "open": [100.0 + i for i in range(14)],
+                "high": [101.0 + i for i in range(14)],
+                "low": [99.0 + i for i in range(14)],
+                "close": [100.5 + i for i in range(14)],
+                "volume": [100_000 for _ in range(14)],
+                "vwap": [100.2 + i for i in range(14)],
+            },
+            index=idx_new,
+        )
+        prov.market_loader.save_ticker_daily(sym, df_fresh)
+        out = df_fresh.copy()
+        out.attrs["_refresh_wrote"] = True
+        out.attrs["_target_row_replaced"] = True
+        return out
+
+    def slow_intraday(sym: str, interval: str = "1h", count: int = 10):
+        nonlocal intraday_calls
+        with count_lock:
+            intraday_calls += 1
+        time.sleep(0.04)
+        return [{"date": 1762800000, "open": 110.0, "high": 111.0, "low": 109.0, "close": 110.5, "volume": 5000}]
+
+    monkeypatch.setattr(prov.market_loader, "fetch_live_quote", slow_quote)
+    monkeypatch.setattr(prov.market_loader, "refresh_ticker_daily", slow_daily)
+    monkeypatch.setattr(prov.market_loader, "fetch_intraday_bars", slow_intraday)
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        q_futs = [pool.submit(prov._fetch_live_quote_cached, "SFLY") for _ in range(5)]
+        d_futs = [pool.submit(prov._maybe_refresh_daily, "SFLY") for _ in range(5)]
+        ih_futs = [pool.submit(prov.get_historical_prices, "SFLY", 1, "1h") for _ in range(5)]
+        quote_results = [f.result() for f in q_futs]
+        for f in d_futs:
+            f.result()
+        ih_results = [f.result() for f in ih_futs]
+
+    assert quote_calls == 1
+    assert refresh_calls == 1
+    assert intraday_calls == 1
+    assert all(r is not None and r["price"] == 115.25 for r in quote_results)
+    assert all(len(r) == 1 for r in ih_results)
+
+    # 3. get_latest_quote skips _maybe_refresh_daily when live quote succeeds
+    monkeypatch.setattr(
+        prov,
+        "_maybe_refresh_daily",
+        lambda sym: (_ for _ in ()).throw(AssertionError("get_latest_quote should not block on daily refresh")),
+    )
+    q_fast = prov.get_latest_quote("SFLY")
+    assert q_fast["price"] == 115.25
+
+    # 4. WebSocketBroadcaster candle_refreshes conflation & fast-lane dispatch
+    bc = WebSocketBroadcaster()
+    bc.queue_candle_refresh("ba", "1D")
+    bc.queue_candle_refresh("BA", "1h")
+    assert bc.has_pending_data() is True
+    flushed = json.loads(bc.flush_conflated_frame() or "{}")
+    assert flushed["candle_refreshes"] == {"BA": ["1d", "1h"]}
+    assert bc.has_pending_data() is False
+
+    async def _verify_fast_lane() -> None:
+        gate = threading.Event()
+        slow_entered = threading.Event()
+        methods_seen: list[str] = []
+
+        def rpc_fn(raw: str) -> str:
+            req = json.loads(raw)
+            m = req["method"]
+            methods_seen.append(m)
+            if m == "get_signal":
+                slow_entered.set()
+                gate.wait(timeout=10.0)
+            return json.dumps({"jsonrpc": "2.0", "result": {"ok": True}, "id": req["id"]})
+
+        class _WS:
+            def __init__(self) -> None:
+                self.sent: list[str] = []
+
+            async def send(self, data: str) -> None:
+                self.sent.append(data)
+
+        fast_bc = WebSocketBroadcaster(rpc_handler=rpc_fn)
+        fast_bc._rpc_semaphore = asyncio.Semaphore(1)
+        fast_bc._history_rpc_semaphore = asyncio.Semaphore(1)
+        fast_ws = _WS()
+        slow_task = asyncio.create_task(
+            fast_bc._dispatch_client_rpc(
+                fast_ws,
+                json.dumps({"jsonrpc": "2.0", "method": "get_signal", "params": {"ticker": "NVDA"}, "id": 1}),
+            )
+        )
+        try:
+            entered = await asyncio.to_thread(slow_entered.wait, 2.0)
+            assert entered is True
+            # Separate history lane completes even while slow signal semaphore is saturated
+            await asyncio.wait_for(
+                fast_bc._dispatch_client_rpc(
+                    fast_ws,
+                    json.dumps({"jsonrpc": "2.0", "method": "get_historical_prices", "params": {"ticker": "BA"}, "id": 2}),
+                ),
+                timeout=1.5,
+            )
+            # Fast control lane (ping / execute_command) also completes independently
+            await asyncio.wait_for(
+                fast_bc._dispatch_client_rpc(
+                    fast_ws,
+                    json.dumps({"jsonrpc": "2.0", "method": "execute_command", "params": {"raw_input": "BA GP"}, "id": 3}),
+                ),
+                timeout=1.5,
+            )
+            parsed_msgs = [json.loads(s) for s in fast_ws.sent]
+            by_id = {m["id"]: m for m in parsed_msgs}
+            assert by_id.get(2, {}).get("result") == {"ok": True}
+            assert by_id.get(3, {}).get("result") == {"ok": True}
+            assert 1 not in by_id
+        finally:
+            gate.set()
+            await slow_task
+        final_by_id = {json.loads(s)["id"]: json.loads(s) for s in fast_ws.sent}
+        assert final_by_id.get(1, {}).get("result") == {"ok": True}
+
+    asyncio.run(_verify_fast_lane())
+
+    # 5. Daemon SWR path returns disk bars immediately and drains background queue on stop_async
+    from src.main import AmstalEngineDaemon
+
+    prov_swr = LiveInferenceProvider(lakehouse_dir=tmp_path / "swr_lh", enable_live_fetch=True)
+    daemon = AmstalEngineDaemon(socket_path=str(tmp_path / "swr_daemon.sock"), ws_port=0)
+    daemon.live_provider = prov_swr
+    prov_swr._on_daily_bars_updated = daemon._notify_daily_bars_updated
+    daemon.uds_server.signal_provider = prov_swr.get_signal
+    daemon.uds_server.tick_provider = prov_swr.get_latest_quote
+    daemon.uds_server.historical_prices_provider = daemon._serve_historical_prices_swr
+    prov_swr.market_loader.save_ticker_daily("SWRD", df_stale)
+    monkeypatch.setattr(prov_swr.market_loader, "_latest_expected_trading_date", lambda: pd.Timestamp("2025-11-14"))
+
+    updated_flag = {"ran": False}
+
+    def bg_daily_update(sym: str, **kw):
+        updated_flag["ran"] = True
+        idx_new = pd.bdate_range(end="2025-11-14", periods=14, name="timestamp")
+        df_fresh = pd.DataFrame(
+            {
+                "open": [100.0 + i for i in range(14)],
+                "high": [101.0 + i for i in range(14)],
+                "low": [99.0 + i for i in range(14)],
+                "close": [100.5 + i for i in range(14)],
+                "volume": [100_000 for _ in range(14)],
+                "vwap": [100.2 + i for i in range(14)],
+            },
+            index=idx_new,
+        )
+        prov_swr.market_loader.save_ticker_daily(sym, df_fresh)
+        out = df_fresh.copy()
+        out.attrs["_refresh_wrote"] = True
+        out.attrs["_target_row_replaced"] = True
+        return out
+
+    monkeypatch.setattr(prov_swr.market_loader, "refresh_ticker_daily", bg_daily_update)
+    monkeypatch.setattr(prov_swr.market_loader, "fetch_live_quote", lambda s: {
+        "ticker": s,
+        "price": 115.25,
+        "open": 114.0,
+        "high": 116.0,
+        "low": 113.5,
+        "volume": 250_000,
+        "date": "2025-11-14",
+        "timestamp_ms": int(pd.Timestamp("2025-11-14 15:00:00", tz="America/New_York").timestamp() * 1000),
+        "observation_timestamp_ms": int(pd.Timestamp("2025-11-14 15:00:00", tz="America/New_York").timestamp() * 1000),
+    })
+
+    async def _verify_daemon_swr() -> None:
+        daemon._loop = asyncio.get_running_loop()
+        daemon._stop_event = asyncio.Event()
+        try:
+            raw_resp = await asyncio.to_thread(
+                daemon.uds_server.process_message,
+                json.dumps({
+                    "jsonrpc": "2.0",
+                    "method": "get_historical_prices",
+                    "params": {"ticker": "SWRD", "count": 5, "interval": "1d"},
+                    "id": "swr-1",
+                }),
+            )
+            resp = json.loads(raw_resp)
+            assert len(resp["result"]) == 5
+            assert resp["result"][0]["date"] == "2025-11-10"
+            await asyncio.sleep(0.05)
+            if daemon._bg_refresh_queue is not None:
+                await asyncio.wait_for(daemon._bg_refresh_queue.join(), timeout=2.0)
+            assert updated_flag["ran"] is True
+            flushed_swr = json.loads(daemon.ws_broadcaster.flush_conflated_frame() or "{}")
+            assert "SWRD" in flushed_swr.get("ticks", {})
+            assert "SWRD" in flushed_swr.get("signals", {})
+            assert flushed_swr.get("candle_refreshes", {}).get("SWRD") == ["1d"]
+
+            # Expired quote fallback must NOT spuriously emit bars_updated=True when fetch fails
+            with prov_swr._lock:
+                old_ts, old_q = prov_swr._live_quote_cache["SWRD"]
+                prov_swr._live_quote_cache["SWRD"] = (old_ts - prov_swr._QUOTE_TTL_SECONDS - 5.0, old_q)
+            monkeypatch.setattr(prov_swr.market_loader, "fetch_live_quote", lambda s: None)
+            noop = prov_swr.refresh_symbol_for_stream("SWRD", "1d")
+            assert noop["bars_updated"] is False
+
+            # get_latest_quote still refreshes daily on expired fallback
+            refreshed_daily_on_fb = {"called": False}
+            orig_maybe = prov_swr._maybe_refresh_daily
+            monkeypatch.setattr(prov_swr, "_maybe_refresh_daily", lambda sym: refreshed_daily_on_fb.__setitem__("called", True))
+            q_fb = prov_swr.get_latest_quote("SWRD")
+            assert q_fb["price"] == 115.25
+            assert refreshed_daily_on_fb["called"] is True
+            monkeypatch.setattr(prov_swr, "_maybe_refresh_daily", orig_maybe)
+        finally:
+            await daemon.stop_async()
+
+    asyncio.run(_verify_daemon_swr())
+
+    # 6. Joined short intraday fetch allows follow-up larger fetch, and event-synchronized ordering
+    short_started = threading.Event()
+    short_gate = threading.Event()
+    intraday_reqs: list[int] = []
+
+    def var_intraday(sym: str, interval: str = "1h", count: int = 10):
+        intraday_reqs.append(count)
+        if count <= 5:
+            short_started.set()
+            short_gate.wait(timeout=2.0)
+        return [
+            {"date": 1762800000 + i * 3600, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000}
+            for i in range(count)
+        ]
+
+    prov_ih = LiveInferenceProvider(lakehouse_dir=tmp_path / "ih_lh", enable_live_fetch=True)
+    monkeypatch.setattr(prov_ih.market_loader, "fetch_intraday_bars", var_intraday)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_small = pool.submit(prov_ih.get_historical_prices, "IHVAR", 5, "1h")
+        assert short_started.wait(timeout=2.0) is True
+        f_large = pool.submit(prov_ih.get_historical_prices, "IHVAR", 12, "1h")
+        time.sleep(0.02)
+        short_gate.set()
+        small_res = f_small.result()
+        large_res = f_large.result()
+    assert len(small_res) == 5
+    assert len(large_res) == 12
+    assert intraday_reqs == [5, 12]
+    # Interval-specific intraday failure backoff: empty 1h does NOT block 4h
+    monkeypatch.setattr(
+        prov_ih.market_loader,
+        "fetch_intraday_bars",
+        lambda sym, interval="1h", count=10: (
+            []
+            if interval == "1h"
+            else [{"date": 1762800000, "open": 200.0, "high": 201.0, "low": 199.0, "close": 200.5, "volume": 500}]
+        ),
+    )
+    assert prov_ih.get_historical_prices("IHFAIL", 5, "1h") == []
+    res_4h_after_1h_fail = prov_ih.get_historical_prices("IHFAIL", 5, "4h")
+    assert len(res_4h_after_1h_fail) == 1
+    assert res_4h_after_1h_fail[0]["close"] == 200.5
+    # Background refresh preserves larger 12-bar request count instead of shrinking to count=4
+    monkeypatch.setattr(prov_ih.market_loader, "fetch_intraday_bars", var_intraday)
+    prov_ih._intraday_cache[("IHVAR", "1h")] = (0.0, large_res)
+    prev_ih_len = len(intraday_reqs)
+    prov_ih.refresh_symbol_for_stream("IHVAR", "1h", count=4)
+    assert intraday_reqs[prev_ih_len:] == [12]
+
+    # 7. Active ticker cap evicts oldest ticker cleanly instead of permanently wedging first 64
+    from src.ipc.uds_server import JsonRpcUdsServer
+
+    srv_cap = JsonRpcUdsServer(socket_path="/tmp/test_cap.sock")
+    for i in range(70):
+        srv_cap._record_active_ticker(f"SYM{i}")
+    rec_snap, act_snap = srv_cap.get_ticker_snapshots()
+    assert len(act_snap) == 64
+    assert "SYM0" not in act_snap
+    assert "SYM69" in act_snap
+    assert len(rec_snap) == 24
+    assert rec_snap[-1] == "SYM69"
+
+
+def test_swr_signal_tick_regime_duckdb_reuse_and_event_conflation(tmp_path, monkeypatch) -> None:
+    """SWR signal/tick/regime never block on network for cached Parquets and DuckDB reuse skips re-opening."""
+    import asyncio
+    import time
+    from unittest.mock import MagicMock
+    import duckdb
+    import numpy as np
+    import pandas as pd
+
+    from src.ipc.live_providers import LiveInferenceProvider
+    from src.main import AmstalEngineDaemon
+
+    prov = LiveInferenceProvider(lakehouse_dir=tmp_path / "lh_swr2", enable_live_fetch=True)
+    idx = pd.bdate_range(end="2025-11-10", periods=40, name="timestamp")
+    df_base = pd.DataFrame(
+        {
+            "open": np.linspace(100.0, 120.0, len(idx)),
+            "high": np.linspace(101.0, 121.5, len(idx)),
+            "low": np.linspace(99.0, 119.0, len(idx)),
+            "close": np.linspace(100.5, 120.8, len(idx)),
+            "volume": [150_000 for _ in idx],
+            "vwap": np.linspace(100.3, 120.4, len(idx)),
+        },
+        index=idx,
+    )
+    for sym in ("SPY", "SMH", "SWRS"):
+        prov.market_loader.save_ticker_daily(sym, df_base)
+
+    monkeypatch.setattr(prov.market_loader, "_latest_expected_trading_date", lambda: pd.Timestamp("2025-11-14"))
+    mock_quote_err = MagicMock(side_effect=AssertionError("fetch_live_quote must not run synchronously under prefer_cached"))
+    mock_refresh_err = MagicMock(side_effect=AssertionError("refresh_ticker_daily must not run synchronously under prefer_cached"))
+    monkeypatch.setattr(prov.market_loader, "fetch_live_quote", mock_quote_err)
+    monkeypatch.setattr(prov.market_loader, "refresh_ticker_daily", mock_refresh_err)
+
+    stale_calls: list[tuple[str, str]] = []
+    q_swr = prov.get_latest_quote(
+        "SWRS", prefer_cached=True, on_stale=lambda s, iv: stale_calls.append((f"q:{s}", iv))
+    )
+    assert q_swr["price"] == round(float(df_base["close"].iloc[-1]), 2)
+    assert ("q:SWRS", "1d") in stale_calls
+
+    sig_swr = prov.get_signal(
+        "SWRS", prefer_cached=True, on_stale=lambda s, iv: stale_calls.append((f"s:{s}", iv))
+    )
+    assert sig_swr["ticker"] == "SWRS"
+    assert ("s:SWRS", "1d") in stale_calls
+    mock_quote_err.assert_not_called()
+    mock_refresh_err.assert_not_called()
+
+    # Thread-local DuckDB reuse executes without creating a new connection per call when unpatched,
+    # while falling back to duckdb.connect whenever tests monkeypatch duckdb.connect.
+    p_swrs = prov.market_loader.daily_dir / "SWRS.parquet"
+    df_reuse_1 = prov.market_loader.query_parquet_duckdb(p_swrs)
+    df_reuse_2 = prov.market_loader.query_parquet_duckdb(p_swrs)
+    assert len(df_reuse_1) == len(df_base) == len(df_reuse_2)
+
+    patched_calls = {"count": 0}
+    orig_conn = duckdb.connect
+
+    def _counting_connect(*args, **kwargs):
+        patched_calls["count"] += 1
+        return orig_conn(*args, **kwargs)
+
+    monkeypatch.setattr(duckdb, "connect", _counting_connect)
+    df_patched = prov.market_loader.query_parquet_duckdb(p_swrs)
+    assert len(df_patched) == len(df_base)
+    assert patched_calls["count"] == 1
+
+    # Daemon wires SWR signal/tick providers & wakes conflation loop via event without 250ms idle stall
+    monkeypatch.setattr(duckdb, "connect", orig_conn)
+    monkeypatch.setattr(prov.market_loader, "fetch_live_quote", lambda s: None)
+    monkeypatch.setattr(prov.market_loader, "refresh_ticker_daily", lambda s, **kw: None)
+
+    daemon = AmstalEngineDaemon(
+        socket_path=str(tmp_path / "swr2.sock"),
+        ws_host="127.0.0.1",
+        ws_port=0,
+    )
+    daemon.live_provider = prov
+    prov._on_daily_bars_updated = daemon._notify_daily_bars_updated
+
+    async def _verify_event_wakeup() -> None:
+        daemon._loop = asyncio.get_running_loop()
+        daemon._stop_event = asyncio.Event()
+        daemon.ws_broadcaster.is_running = True
+        sent_frames: list[str] = []
+
+        class _DummyClient:
+            async def send(self, msg: str) -> None:
+                sent_frames.append(msg)
+
+        client = _DummyClient()
+        daemon.ws_broadcaster.clients.add(client)
+        daemon.ws_broadcaster._client_locks[client] = asyncio.Lock()
+        conflation_task = asyncio.create_task(daemon.ws_broadcaster._conflation_loop())
+        try:
+            await asyncio.sleep(0.01)
+            raw_sig = await asyncio.to_thread(
+                daemon.uds_server.process_message,
+                json.dumps({"jsonrpc": "2.0", "method": "get_signal", "params": {"ticker": "SWRS"}, "id": "sig-swr"}),
+            )
+            assert json.loads(raw_sig)["result"]["ticker"] == "SWRS"
+
+            t_push = time.monotonic()
+            daemon.ws_broadcaster.queue_candle_refresh("SWRS", "1d")
+            for _ in range(40):
+                if sent_frames:
+                    break
+                await asyncio.sleep(0.01)
+            elapsed = time.monotonic() - t_push
+            assert len(sent_frames) >= 1
+            assert elapsed < 0.15
+            payload = json.loads(sent_frames[-1])
+            assert payload["candle_refreshes"]["SWRS"] == ["1d"]
+        finally:
+            daemon.ws_broadcaster.is_running = False
+            if daemon.ws_broadcaster._wakeup_event is not None:
+                daemon.ws_broadcaster._wakeup_event.set()
+            conflation_task.cancel()
+            try:
+                await conflation_task
+            except asyncio.CancelledError:
+                pass
+            await daemon.stop_async()
+
+    asyncio.run(_verify_event_wakeup())
+
+    # 8. Stream refresh must not republish expired quote on failure, prewarm short SPY skips network,
+    # and provider can cleanly reopen after daemon stop_async().
+    prov.start()
+    short_prov = LiveInferenceProvider(lakehouse_dir=tmp_path / "short_spy_lh", enable_live_fetch=True)
+    short_idx = pd.bdate_range(end="2025-11-10", periods=10, name="timestamp")
+    df_short = df_base.iloc[:10].copy()
+    df_short.index = short_idx
+    short_prov.market_loader.save_ticker_daily("SPY", df_short)
+    mock_short_regime = MagicMock()
+    monkeypatch.setattr(short_prov, "get_macro_regime", mock_short_regime)
+    assert short_prov.prewarm_tickers(["SPY"]) == 1
+    mock_short_regime.assert_not_called()
+
+    with prov._lock:
+        prov._live_quote_cache["SWRS"] = (0.0, {"ticker": "SWRS", "price": 99.0, "date": "2025-11-10"})
+        prov._failed_yf_until.pop("q:SWRS", None)
+    monkeypatch.setattr(prov.market_loader, "fetch_live_quote", lambda s: None)
+    res_expired = prov.refresh_symbol_for_stream("SWRS", "1d")
+    assert res_expired["quote"] is None
+
+    # Failed intraday refresh retains prior cached depth & returns cached slice on the failing attempt
+    with prov._lock:
+        cached_ih = [{"date": 1762800000 + i * 3600, "open": 10.0, "high": 11.0, "low": 9.0, "close": 10.5, "volume": 100} for i in range(15)]
+        prov._intraday_cache[("IHKEEP", "1h")] = (0.0, cached_ih)
+        prov._intraday_requested_counts[("IHKEEP", "1h")] = 15
+        prov._failed_yf_until.pop("ih:IHKEEP:1h", None)
+    ih_req_seen: list[int] = []
+    monkeypatch.setattr(
+        prov.market_loader,
+        "fetch_intraday_bars",
+        lambda sym, interval="1h", count=10: (ih_req_seen.append(count) or []),
+    )
+    got_ih = prov.get_historical_prices("IHKEEP", count=5, interval="1h")
+    assert ih_req_seen == [15]
+    assert len(got_ih) == 5
+
+    # Expired quote revalidating to same values marks bars_updated=True (quote became usable again)
+    with prov._lock:
+        prov._live_quote_cache["SWRS"] = (0.0, {"ticker": "SWRS", "price": 99.0, "date": "2025-11-10"})
+        prov._failed_yf_until.pop("q:SWRS", None)
+    monkeypatch.setattr(prov.market_loader, "fetch_live_quote", lambda s: {"ticker": s, "price": 99.0, "date": "2025-11-10"})
+    res_usable = prov.refresh_symbol_for_stream("SWRS", "1d")
+    assert res_usable["bars_updated"] is True
+    assert res_usable["quote"]["price"] == 99.0
+    prov.shutdown()
+
+
+
+
+
+
 
 
 

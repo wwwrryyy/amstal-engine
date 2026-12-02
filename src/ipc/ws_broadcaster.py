@@ -5,6 +5,7 @@ matching the Target Output API Contract over ws://127.0.0.1:8194 (canonical Bloo
 """
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import math
@@ -299,12 +300,45 @@ class WebSocketBroadcaster:
         self.pending_ticks: Dict[str, Dict[str, Any]] = {}
         self.pending_signals: Dict[str, Dict[str, Any]] = {}
         self.pending_regime: Optional[Dict[str, Any]] = None
+        self.pending_candle_refreshes: Dict[str, Set[str]] = {}
         self.clients: Set[Any] = set()
         self._client_locks: Dict[Any, asyncio.Lock] = {}
         self._rpc_semaphore: Optional[asyncio.Semaphore] = None
+        self._fast_rpc_semaphore: Optional[asyncio.Semaphore] = None
+        self._history_rpc_semaphore: Optional[asyncio.Semaphore] = None
+        self._fast_executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(
+            max_workers=4,
+            thread_name_prefix="amstal-fast",
+        )
+        self._history_executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(
+            max_workers=8,
+            thread_name_prefix="amstal-hist",
+        )
         self.is_running: bool = False
         self._server = None
         self._conflation_task = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._wakeup_event: Optional[asyncio.Event] = None
+        self._urgent_flush: bool = False
+
+    def _signal_wakeup(self, urgent: bool = False) -> None:
+        if urgent:
+            self._urgent_flush = True
+        loop = self._loop
+        ev = self._wakeup_event
+        if loop is None or ev is None or loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            ev.set()
+        else:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
 
     @staticmethod
     def _is_valid_ts_ms(val: Any) -> bool:
@@ -355,24 +389,40 @@ class WebSocketBroadcaster:
                 self.pending_ticks[t].update(patch)
         if not self._is_valid_ts_ms(self.pending_ticks[t].get("timestamp_ms")):
             self.pending_ticks[t]["timestamp_ms"] = int(time.time() * 1000)
+        self._signal_wakeup(urgent=False)
 
     def queue_signal(self, ticker: str, signal_frame: Dict[str, Any]) -> None:
         """Queues an updated QARE-MM v1.3 signal recommendation frame."""
         self.pending_signals[ticker.upper()] = signal_frame
+        self._signal_wakeup(urgent=True)
 
     def queue_regime(self, regime_data: Dict[str, Any]) -> None:
         """Queues updated macro volatility regime state."""
         self.pending_regime = regime_data
+        self._signal_wakeup(urgent=False)
+
+    def queue_candle_refresh(self, ticker: str, interval: str = "1d") -> None:
+        """Notifies terminals that background refresh updated OHLCV bars for (ticker, interval)."""
+        sym = ticker.upper().strip()
+        iv = (interval or "1d").lower().strip() or "1d"
+        if sym:
+            self.pending_candle_refreshes.setdefault(sym, set()).add(iv)
+            self._signal_wakeup(urgent=True)
 
     def has_pending_data(self) -> bool:
-        return bool(self.pending_ticks or self.pending_signals or self.pending_regime)
+        return bool(
+            self.pending_ticks
+            or self.pending_signals
+            or self.pending_regime
+            or self.pending_candle_refreshes
+        )
 
     def flush_conflated_frame(self) -> Optional[str]:
         """Flushes aggregated state changes into a single conflated UTF-8 JSON payload."""
         if not self.has_pending_data():
             return None
 
-        frame = {
+        frame: Dict[str, Any] = {
             "type": "CONFLATED_STREAM_FRAME",
             "conflation_interval_ms": int(self.conflation_interval * 1000),
             "timestamp_ms": int(time.time() * 1000),
@@ -380,11 +430,16 @@ class WebSocketBroadcaster:
             "signals": self.pending_signals,
             "macro_regime": self.pending_regime,
         }
+        if self.pending_candle_refreshes:
+            frame["candle_refreshes"] = {
+                sym: sorted(ivs) for sym, ivs in self.pending_candle_refreshes.items()
+            }
 
         # Clear buffer
         self.pending_ticks = {}
         self.pending_signals = {}
         self.pending_regime = None
+        self.pending_candle_refreshes = {}
 
         return json.dumps(_sanitize_json_obj(frame), allow_nan=False)
 
@@ -408,28 +463,85 @@ class WebSocketBroadcaster:
                 self._client_locks.pop(c, None)
 
     async def _conflation_loop(self) -> None:
-        """Background loop executing conflation flushes."""
+        """Event-driven background loop executing conflation flushes."""
+        self._loop = asyncio.get_running_loop()
+        if self._wakeup_event is None:
+            self._wakeup_event = asyncio.Event()
         while self.is_running:
             try:
-                # If no clients or no pending data, back off to conserve CPU
+                ev = self._wakeup_event
+                assert ev is not None
                 if not self.clients or not self.has_pending_data():
-                    await asyncio.sleep(0.25)
+                    ev.clear()
+                    if self.clients and self.has_pending_data():
+                        continue
+                    try:
+                        await asyncio.wait_for(ev.wait(), timeout=0.25)
+                    except asyncio.TimeoutError:
+                        pass
                     continue
-                await asyncio.sleep(self.conflation_interval)
+                if self._urgent_flush:
+                    self._urgent_flush = False
+                    urgent_window = min(self.conflation_interval, 0.02)
+                    if urgent_window > 0:
+                        await asyncio.sleep(urgent_window)
+                elif self.conflation_interval > 0:
+                    ev.clear()
+                    if not self._urgent_flush:
+                        try:
+                            await asyncio.wait_for(ev.wait(), timeout=self.conflation_interval)
+                        except asyncio.TimeoutError:
+                            pass
+                    if self._urgent_flush:
+                        self._urgent_flush = False
+                        urgent_window = min(self.conflation_interval, 0.02)
+                        if urgent_window > 0:
+                            await asyncio.sleep(urgent_window)
                 await self.broadcast_conflated_updates()
             except asyncio.CancelledError:
                 break
             except Exception:
                 pass
 
+    _FAST_LANE_METHODS: frozenset[str] = frozenset({
+        "ping",
+        "execute_command",
+    })
+
     async def _dispatch_client_rpc(self, websocket: Any, message: str) -> None:
         if not self.rpc_handler:
             return
         if self._rpc_semaphore is None:
             self._rpc_semaphore = asyncio.Semaphore(8)
+        if self._fast_rpc_semaphore is None:
+            self._fast_rpc_semaphore = asyncio.Semaphore(16)
+        if self._history_rpc_semaphore is None:
+            self._history_rpc_semaphore = asyncio.Semaphore(8)
+        method_name = ""
         try:
-            async with self._rpc_semaphore:
-                resp = await asyncio.to_thread(self.rpc_handler, message)
+            parsed_meta = json.loads(message)
+            if isinstance(parsed_meta, dict):
+                method_name = str(parsed_meta.get("method") or "")
+        except Exception:
+            method_name = ""
+        if method_name in self._FAST_LANE_METHODS:
+            sem = self._fast_rpc_semaphore
+        elif method_name == "get_historical_prices":
+            sem = self._history_rpc_semaphore
+        else:
+            sem = self._rpc_semaphore
+        try:
+            if method_name in self._FAST_LANE_METHODS and self._fast_executor is not None:
+                loop = asyncio.get_running_loop()
+                async with sem:
+                    resp = await loop.run_in_executor(self._fast_executor, self.rpc_handler, message)
+            elif method_name == "get_historical_prices" and self._history_executor is not None:
+                loop = asyncio.get_running_loop()
+                async with sem:
+                    resp = await loop.run_in_executor(self._history_executor, self.rpc_handler, message)
+            else:
+                async with sem:
+                    resp = await asyncio.to_thread(self.rpc_handler, message)
             if resp:
                 await self._safe_send(websocket, resp)
         except Exception:
@@ -467,6 +579,16 @@ class WebSocketBroadcaster:
 
     async def start(self) -> None:
         """Starts WebSocket server and 100ms background conflation loop."""
+        if self._fast_executor is None:
+            self._fast_executor = ThreadPoolExecutor(
+                max_workers=4,
+                thread_name_prefix="amstal-fast",
+            )
+        if self._history_executor is None:
+            self._history_executor = ThreadPoolExecutor(
+                max_workers=8,
+                thread_name_prefix="amstal-hist",
+            )
         try:
             import websockets
 
@@ -477,6 +599,9 @@ class WebSocketBroadcaster:
                 "https://tauri.localhost",
                 "http://tauri.localhost",
             ]
+            self._loop = asyncio.get_running_loop()
+            self._wakeup_event = asyncio.Event()
+            self._urgent_flush = False
             self.is_running = True
             self._server = await websockets.serve(
                 self.register_client,
@@ -486,17 +611,36 @@ class WebSocketBroadcaster:
             )
             self._conflation_task = asyncio.create_task(self._conflation_loop())
         except ImportError:
+            self._loop = asyncio.get_running_loop()
+            self._wakeup_event = asyncio.Event()
+            self._urgent_flush = False
             self.is_running = True
             self._conflation_task = asyncio.create_task(self._conflation_loop())
 
     async def stop(self) -> None:
         """Gracefully stops broadcaster and closes all client connections."""
         self.is_running = False
+        if self._wakeup_event is not None:
+            self._wakeup_event.set()
         if self._conflation_task:
             self._conflation_task.cancel()
+            try:
+                await self._conflation_task
+            except asyncio.CancelledError:
+                pass
             self._conflation_task = None
+        self._wakeup_event = None
+        self._loop = None
         if self._server:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        if self._fast_executor is not None:
+            fast_exec = self._fast_executor
+            self._fast_executor = None
+            await asyncio.to_thread(fast_exec.shutdown, wait=True)
+        if self._history_executor is not None:
+            hist_exec = self._history_executor
+            self._history_executor = None
+            await asyncio.to_thread(hist_exec.shutdown, wait=True)
         self.clients.clear()

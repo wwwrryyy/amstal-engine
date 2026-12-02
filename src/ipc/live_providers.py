@@ -6,6 +6,7 @@ authentic SEC EDGAR / Yahoo Finance fundamentals, and Kelly sizing.
 """
 
 from collections.abc import Mapping
+from concurrent.futures import CancelledError as FutureCancelledError, ThreadPoolExecutor
 from datetime import date, datetime, time as dt_time, timezone
 import hashlib
 import json
@@ -16,7 +17,7 @@ from pathlib import Path
 import pickle
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -97,6 +98,20 @@ class LiveInferenceProvider:
         self._daily_refresh_attempted: Dict[str, float] = {}
         self._failed_yf_until: Dict[str, float] = {}
         self._partial_bar_obs_ms: Dict[str, Tuple[str, int, int]] = {}
+        self._inflight_daily_refresh: Dict[str, threading.Event] = {}
+        self._inflight_quote_fetch: Dict[str, threading.Event] = {}
+        self._inflight_intraday_fetch: Dict[Tuple[str, str], threading.Event] = {}
+        self._intraday_requested_counts: Dict[Tuple[str, str], int] = {}
+        self._intraday_pending_max_count: Dict[Tuple[str, str], int] = {}
+        self._intraday_commit_gen: Dict[Tuple[str, str], int] = {}
+        self._intraday_refresh_subscribers: Set[Tuple[str, str]] = set()
+        self._quote_refresh_subscribers: Set[str] = set()
+        self._on_daily_bars_updated: Optional[Callable[[str], None]] = None
+        self._on_intraday_bars_updated: Optional[Callable[[str, str], None]] = None
+        self._on_quote_updated: Optional[Callable[[str, Dict[str, Any]], None]] = None
+        self._refresh_io_pool: Optional[ThreadPoolExecutor] = None
+        self._closing: bool = False
+        self._stopping_event = threading.Event()
 
         # High-frequency inference & RPC caches
         self._regime_cache: Optional[Tuple[Tuple[str, float], float, Dict[str, Any]]] = None
@@ -116,6 +131,61 @@ class LiveInferenceProvider:
         self._class_priors: Optional[Tuple[float, float, float]] = None
 
         self._load_weights()
+
+    def start(self) -> None:
+        """Re-enables provider background pool submissions for a new lifecycle run."""
+        with self._lock:
+            self._closing = False
+            self._stopping_event.clear()
+
+    def begin_shutdown(self) -> None:
+        """Signals ongoing refresh loops to stop and prevents creating new worker pools."""
+        with self._lock:
+            self._closing = True
+            self._stopping_event.set()
+
+    def _submit_quote_fetch(self, fn: Callable[[], Any]) -> Optional[Any]:
+        """Atomically submits a background quote task unless provider shutdown has begun."""
+        with self._lock:
+            if self._closing or self._stopping_event.is_set():
+                return None
+            if self._refresh_io_pool is None:
+                self._refresh_io_pool = ThreadPoolExecutor(
+                    max_workers=4, thread_name_prefix="amstal-io"
+                )
+            return self._refresh_io_pool.submit(fn)
+
+    def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:
+        """Releases internal background worker threads cleanly."""
+        with self._lock:
+            self._closing = True
+            self._stopping_event.set()
+            pool = self._refresh_io_pool
+            self._refresh_io_pool = None
+        if pool is not None:
+            pool.shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    def prewarm_tickers(self, tickers: List[str]) -> int:
+        """Loads cached disk Parquets and macro regime into memory without network I/O."""
+        warmed = 0
+        seen: Set[str] = set()
+        for raw_sym in tickers:
+            if self._stopping_event.is_set():
+                break
+            sym = raw_sym.upper().strip()
+            if not sym or sym in seen:
+                continue
+            seen.add(sym)
+            df = self._load_disk_daily(sym)
+            if df is not None and len(df) > 0:
+                warmed += 1
+        df_spy = self._load_disk_daily("SPY")
+        if df_spy is not None and len(df_spy) >= 30 and not self._stopping_event.is_set():
+            try:
+                self.get_macro_regime(prefer_cached=True, allow_network_fallback=False)
+            except Exception:
+                pass
+        return warmed
 
     def _load_weights(self) -> None:
         """Loads serialized weights if manifest exists."""
@@ -206,15 +276,21 @@ class LiveInferenceProvider:
             return self.market_loader.load_ticker_daily(sym)
 
     def _maybe_refresh_daily(self, sym: str) -> None:
-        """Refreshes stale or missing daily Parquet from yfinance with per-symbol cooldown."""
+        """Refreshes stale or missing daily Parquet from yfinance with per-symbol cooldown and single-flight dedup."""
         if not self.enable_live_fetch:
             return
         now = time.monotonic()
+        inflight_wait: Optional[threading.Event] = None
         with self._lock:
-            if now < self._failed_yf_until.get(sym, 0.0):
-                return
-            if now - self._daily_refresh_attempted.get(sym, 0.0) < self._DAILY_REFRESH_COOLDOWN_SECONDS:
-                return
+            inflight_wait = self._inflight_daily_refresh.get(sym)
+            if inflight_wait is None:
+                if now < self._failed_yf_until.get(sym, 0.0):
+                    return
+                if now - self._daily_refresh_attempted.get(sym, 0.0) < self._DAILY_REFRESH_COOLDOWN_SECONDS:
+                    return
+        if inflight_wait is not None:
+            inflight_wait.wait(timeout=7.0)
+            return
 
         attempt_started_ms = int(time.time() * 1000)
         expected_latest = self.market_loader._latest_expected_trading_date()
@@ -244,133 +320,239 @@ class LiveInferenceProvider:
             if last_dt >= expected_latest and not needs_post_close_refresh:
                 return
 
-        # Reserve refresh cooldown atomically only after confirming a download is actually needed
+        # Reserve refresh cooldown and single-flight leader slot atomically
+        leader_ev: Optional[threading.Event] = None
+        race_wait: Optional[threading.Event] = None
         with self._lock:
-            now_reserve = time.monotonic()
-            if now_reserve < self._failed_yf_until.get(sym, 0.0):
-                return
-            if now_reserve - self._daily_refresh_attempted.get(sym, 0.0) < self._DAILY_REFRESH_COOLDOWN_SECONDS:
-                return
-            self._daily_refresh_attempted[sym] = now_reserve
+            race_wait = self._inflight_daily_refresh.get(sym)
+            if race_wait is None:
+                now_reserve = time.monotonic()
+                if now_reserve < self._failed_yf_until.get(sym, 0.0):
+                    return
+                if now_reserve - self._daily_refresh_attempted.get(sym, 0.0) < self._DAILY_REFRESH_COOLDOWN_SECONDS:
+                    return
+                self._daily_refresh_attempted[sym] = now_reserve
+                leader_ev = threading.Event()
+                self._inflight_daily_refresh[sym] = leader_ev
+        if race_wait is not None:
+            race_wait.wait(timeout=7.0)
+            return
 
-        refreshed = self.market_loader.refresh_ticker_daily(
-            sym, force_refresh_if_incomplete=needs_post_close_refresh
-        )
-        pq_path = self.market_loader.daily_dir / f"{sym}.parquet"
-        cur_stat_gen: Optional[Tuple[int, int, int, int]] = None
-        new_mtime_ms: Optional[int] = None
-        if pq_path.exists():
-            try:
-                st_cur = pq_path.stat()
-                cur_stat_gen = (st_cur.st_dev, st_cur.st_ino, st_cur.st_mtime_ns, st_cur.st_size)
-                new_mtime_ms = int(st_cur.st_mtime * 1000)
-            except OSError:
-                cur_stat_gen = None
-
-        refreshed_attrs = (getattr(refreshed, "attrs", {}) or {}) if refreshed is not None else {}
-        has_outcome = "_refresh_wrote" in refreshed_attrs
-        wrote_this_call = bool(refreshed_attrs.get("_refresh_wrote")) if has_outcome else False
-        replaced_target = bool(refreshed_attrs.get("_target_row_replaced", True))
-        outcome_gen = refreshed_attrs.get("_refresh_gen") if "_refresh_gen" in refreshed_attrs else prev_stat_gen
-        disk_changed_vs_outcome = bool(
-            cur_stat_gen is not None
-            and (
-                (has_outcome and cur_stat_gen != outcome_gen)
-                or (not has_outcome and not replaced_target and prev_stat_gen is not None and cur_stat_gen != prev_stat_gen)
+        assert leader_ev is not None
+        notify_daily_written = False
+        try:
+            refreshed = self.market_loader.refresh_ticker_daily(
+                sym, force_refresh_if_incomplete=needs_post_close_refresh
             )
-        )
+            pq_path = self.market_loader.daily_dir / f"{sym}.parquet"
+            cur_stat_gen: Optional[Tuple[int, int, int, int]] = None
+            new_mtime_ms: Optional[int] = None
+            if pq_path.exists():
+                try:
+                    st_cur = pq_path.stat()
+                    cur_stat_gen = (st_cur.st_dev, st_cur.st_ino, st_cur.st_mtime_ns, st_cur.st_size)
+                    new_mtime_ms = int(st_cur.st_mtime * 1000)
+                except OSError:
+                    cur_stat_gen = None
 
-        # If another writer modified the partition vs our outcome/read, re-read disk status before scheduling cooldown
-        recheck_disk: Optional[pd.DataFrame] = None
-        if disk_changed_vs_outcome:
+            refreshed_attrs = (getattr(refreshed, "attrs", {}) or {}) if refreshed is not None else {}
+            has_outcome = "_refresh_wrote" in refreshed_attrs
+            wrote_this_call = bool(refreshed_attrs.get("_refresh_wrote")) if has_outcome else False
+            replaced_target = bool(refreshed_attrs.get("_target_row_replaced", True))
+            outcome_gen = refreshed_attrs.get("_refresh_gen") if "_refresh_gen" in refreshed_attrs else prev_stat_gen
+            disk_changed_vs_outcome = bool(
+                cur_stat_gen is not None
+                and (
+                    (has_outcome and cur_stat_gen != outcome_gen)
+                    or (not has_outcome and not replaced_target and prev_stat_gen is not None and cur_stat_gen != prev_stat_gen)
+                )
+            )
+
+            # If another writer modified the partition vs our outcome/read, re-read disk status before scheduling cooldown
+            recheck_disk: Optional[pd.DataFrame] = None
+            if disk_changed_vs_outcome:
+                with self._lock:
+                    self._df_cache.pop(sym, None)
+                    self._partial_bar_obs_ms.pop(sym, None)
+                recheck_disk = self._load_disk_daily(sym)
+
             with self._lock:
-                self._df_cache.pop(sym, None)
-                self._partial_bar_obs_ms.pop(sym, None)
-            recheck_disk = self._load_disk_daily(sym)
+                eff_frame = recheck_disk if disk_changed_vs_outcome else refreshed
+                eff_attrs = (getattr(eff_frame, "attrs", {}) or {}) if eff_frame is not None else {}
+                if has_outcome:
+                    did_write_new = bool(
+                        refreshed is not None
+                        and len(refreshed) > 0
+                        and wrote_this_call
+                        and replaced_target
+                        and not disk_changed_vs_outcome
+                    )
+                else:
+                    did_write_new = bool(
+                        refreshed is not None
+                        and len(refreshed) > 0
+                        and replaced_target
+                        and (prev_mtime_ms is None or new_mtime_ms is None or new_mtime_ms != prev_mtime_ms)
+                    )
+                now_ms = int(time.time() * 1000)
+                _, eff_complete, eff_bar_sched_close = (
+                    self._daily_bar_status_ms(eff_frame)
+                    if eff_frame is not None and len(eff_frame) > 0
+                    else (None, False, None)
+                )
+                eff_sched_close = (
+                    eff_bar_sched_close
+                    if ((did_write_new or disk_changed_vs_outcome) and eff_bar_sched_close is not None)
+                    else disk_sched_close
+                )
+                settle_ms = (
+                    eff_sched_close + MarketDataLoader._POST_CLOSE_SETTLEMENT_MS
+                    if eff_sched_close is not None
+                    else None
+                )
+                committed_write = bool(
+                    did_write_new
+                    or (
+                        has_outcome
+                        and refreshed is not None
+                        and len(refreshed) > 0
+                        and wrote_this_call
+                        and not disk_changed_vs_outcome
+                    )
+                )
+                if committed_write:
+                    notify_daily_written = True
+                    self._df_cache.pop(sym, None)
+                    self._partial_bar_obs_ms.pop(sym, None)
+                if did_write_new and refreshed is not None:
+                    if refreshed_attrs.get("_bar_unsettled") and settle_ms is not None:
+                        # Release 300s reservation when write remains unsettled so settlement triggers a prompt refresh
+                        self._daily_refresh_attempted.pop(sym, None)
+                        if now_ms < settle_ms:
+                            delay_s = max(1.0, (settle_ms - now_ms) / 1000.0 + 0.5)
+                            self._failed_yf_until[sym] = time.monotonic() + delay_s
+                        else:
+                            self._failed_yf_until.pop(sym, None)
+                elif eff_frame is not None and len(eff_frame) > 0 and eff_complete and pd.Timestamp(eff_frame.index[-1]).normalize() >= expected_latest:
+                    self._df_cache.pop(sym, None)
+                    self._partial_bar_obs_ms.pop(sym, None)
+                    self._failed_yf_until.pop(sym, None)
+                elif disk_changed_vs_outcome and eff_frame is not None and len(eff_frame) > 0:
+                    if settle_ms is not None and (eff_attrs.get("_bar_unsettled") or not eff_complete):
+                        self._daily_refresh_attempted.pop(sym, None)
+                        if now_ms < settle_ms:
+                            delay_s = max(1.0, (settle_ms - now_ms) / 1000.0 + 0.5)
+                            self._failed_yf_until[sym] = time.monotonic() + delay_s
+                        else:
+                            self._failed_yf_until.pop(sym, None)
+                    else:
+                        self._failed_yf_until[sym] = time.monotonic() + self._FAILED_TICKER_COOLDOWN_SECONDS
+                elif needs_post_close_refresh or not replaced_target or (has_outcome and not wrote_this_call) or refreshed is None or len(refreshed) == 0:
+                    pending_settlement = bool(
+                        needs_post_close_refresh
+                        and eff_frame is not None
+                        and len(eff_frame) > 0
+                        and settle_ms is not None
+                        and attempt_started_ms < settle_ms
+                    )
+                    if pending_settlement and settle_ms is not None:
+                        if now_ms < settle_ms:
+                            # Wait only until post-close settlement window opens rather than full 15m error backoff
+                            delay_s = max(1.0, (settle_ms - now_ms) / 1000.0 + 0.5)
+                            self._failed_yf_until[sym] = time.monotonic() + delay_s
+                        else:
+                            # Pre-settlement fetch completed after settlement opened -> allow immediate retry
+                            self._failed_yf_until.pop(sym, None)
+                    else:
+                        self._failed_yf_until[sym] = time.monotonic() + self._FAILED_TICKER_COOLDOWN_SECONDS
+                    if needs_post_close_refresh:
+                        # Keep post-close retry eligible cleanly once cooldown clears (#18, #21)
+                        self._daily_refresh_attempted.pop(sym, None)
+        finally:
+            with self._lock:
+                if self._inflight_daily_refresh.get(sym) is leader_ev:
+                    self._inflight_daily_refresh.pop(sym, None)
+            leader_ev.set()
+            if notify_daily_written and self._on_daily_bars_updated is not None:
+                try:
+                    self._on_daily_bars_updated(sym)
+                except Exception:
+                    pass
 
+    def _fetch_live_quote_cached(
+        self, sym: str, *, allow_stale_fallback: bool = True
+    ) -> Optional[Dict[str, Any]]:
+        """Fetches real-time quote from yfinance with short TTL cache, single-flight dedup, and per-ticker backoff."""
+        if not self.enable_live_fetch:
+            return None
+        now = time.monotonic()
+        inflight_wait: Optional[threading.Event] = None
+        leader_ev: Optional[threading.Event] = None
+        prev_cached: Optional[Dict[str, Any]] = None
         with self._lock:
-            eff_frame = recheck_disk if disk_changed_vs_outcome else refreshed
-            eff_attrs = (getattr(eff_frame, "attrs", {}) or {}) if eff_frame is not None else {}
-            if has_outcome:
-                did_write_new = bool(
-                    refreshed is not None
-                    and len(refreshed) > 0
-                    and wrote_this_call
-                    and replaced_target
-                    and not disk_changed_vs_outcome
-                )
-            else:
-                did_write_new = bool(
-                    refreshed is not None
-                    and len(refreshed) > 0
-                    and replaced_target
-                    and (prev_mtime_ms is None or new_mtime_ms is None or new_mtime_ms != prev_mtime_ms)
-                )
-            now_ms = int(time.time() * 1000)
-            _, eff_complete, eff_bar_sched_close = (
-                self._daily_bar_status_ms(eff_frame)
-                if eff_frame is not None and len(eff_frame) > 0
-                else (None, False, None)
-            )
-            eff_sched_close = (
-                eff_bar_sched_close
-                if ((did_write_new or disk_changed_vs_outcome) and eff_bar_sched_close is not None)
-                else disk_sched_close
-            )
-            settle_ms = (
-                eff_sched_close + MarketDataLoader._POST_CLOSE_SETTLEMENT_MS
-                if eff_sched_close is not None
-                else None
-            )
-            if did_write_new and refreshed is not None:
-                self._df_cache.pop(sym, None)
-                self._partial_bar_obs_ms.pop(sym, None)
-                if refreshed_attrs.get("_bar_unsettled") and settle_ms is not None:
-                    # Release 300s reservation when write remains unsettled so settlement triggers a prompt refresh
-                    self._daily_refresh_attempted.pop(sym, None)
-                    if now_ms < settle_ms:
-                        delay_s = max(1.0, (settle_ms - now_ms) / 1000.0 + 0.5)
-                        self._failed_yf_until[sym] = time.monotonic() + delay_s
-                    else:
-                        self._failed_yf_until.pop(sym, None)
-            elif eff_frame is not None and len(eff_frame) > 0 and eff_complete and pd.Timestamp(eff_frame.index[-1]).normalize() >= expected_latest:
-                self._df_cache.pop(sym, None)
-                self._partial_bar_obs_ms.pop(sym, None)
-                self._failed_yf_until.pop(sym, None)
-            elif disk_changed_vs_outcome and eff_frame is not None and len(eff_frame) > 0:
-                if settle_ms is not None and (eff_attrs.get("_bar_unsettled") or not eff_complete):
-                    self._daily_refresh_attempted.pop(sym, None)
-                    if now_ms < settle_ms:
-                        delay_s = max(1.0, (settle_ms - now_ms) / 1000.0 + 0.5)
-                        self._failed_yf_until[sym] = time.monotonic() + delay_s
-                    else:
-                        self._failed_yf_until.pop(sym, None)
-                else:
-                    self._failed_yf_until[sym] = time.monotonic() + self._FAILED_TICKER_COOLDOWN_SECONDS
-            elif needs_post_close_refresh or not replaced_target or (has_outcome and not wrote_this_call) or refreshed is None or len(refreshed) == 0:
-                pending_settlement = bool(
-                    needs_post_close_refresh
-                    and eff_frame is not None
-                    and len(eff_frame) > 0
-                    and settle_ms is not None
-                    and attempt_started_ms < settle_ms
-                )
-                if pending_settlement and settle_ms is not None:
-                    if now_ms < settle_ms:
-                        # Wait only until post-close settlement window opens rather than full 15m error backoff
-                        delay_s = max(1.0, (settle_ms - now_ms) / 1000.0 + 0.5)
-                        self._failed_yf_until[sym] = time.monotonic() + delay_s
-                    else:
-                        # Pre-settlement fetch completed after settlement opened -> allow immediate retry
-                        self._failed_yf_until.pop(sym, None)
-                else:
-                    self._failed_yf_until[sym] = time.monotonic() + self._FAILED_TICKER_COOLDOWN_SECONDS
-                if needs_post_close_refresh:
-                    # Keep post-close retry eligible cleanly once cooldown clears (#18, #21)
-                    self._daily_refresh_attempted.pop(sym, None)
+            cached = self._live_quote_cache.get(sym)
+            if cached is not None and (now - cached[0]) < self._QUOTE_TTL_SECONDS:
+                return cached[1]
+            prev_cached = cached[1] if (cached is not None and allow_stale_fallback) else None
+            if now < self._failed_yf_until.get(f"q:{sym}", 0.0):
+                return prev_cached
+            inflight_wait = self._inflight_quote_fetch.get(sym)
+            if inflight_wait is None:
+                leader_ev = threading.Event()
+                self._inflight_quote_fetch[sym] = leader_ev
 
-    def _fetch_live_quote_cached(self, sym: str) -> Optional[Dict[str, Any]]:
-        """Fetches real-time quote from yfinance with short TTL cache and per-ticker backoff."""
+        if inflight_wait is not None:
+            inflight_wait.wait(timeout=6.0)
+            with self._lock:
+                refreshed_c = self._live_quote_cache.get(sym)
+                if refreshed_c is not None and (time.monotonic() - refreshed_c[0]) < self._QUOTE_TTL_SECONDS:
+                    return refreshed_c[1]
+                if allow_stale_fallback and refreshed_c is not None:
+                    return refreshed_c[1]
+                return prev_cached
+
+        assert leader_ev is not None
+        notify_quote_sub = False
+        committed_quote: Optional[Dict[str, Any]] = None
+        try:
+            quote = self.market_loader.fetch_live_quote(sym)
+            with self._lock:
+                done_mono = time.monotonic()
+                if (
+                    quote is not None
+                    and not quote.get("_future_observation_rejected")
+                    and quote.get("price", 0.0) > 0.0
+                ):
+                    self._live_quote_cache[sym] = (done_mono, quote)
+                    if sym in self._quote_refresh_subscribers:
+                        self._quote_refresh_subscribers.discard(sym)
+                        notify_quote_sub = True
+                        committed_quote = quote
+                    return quote
+                self._quote_refresh_subscribers.discard(sym)
+                self._failed_yf_until[f"q:{sym}"] = done_mono + 60.0
+                return prev_cached
+        finally:
+            with self._lock:
+                if self._inflight_quote_fetch.get(sym) is leader_ev:
+                    self._inflight_quote_fetch.pop(sym, None)
+            leader_ev.set()
+            if notify_quote_sub:
+                if committed_quote is not None and self._on_quote_updated is not None:
+                    try:
+                        self._on_quote_updated(sym, committed_quote)
+                    except Exception:
+                        pass
+                if self._on_daily_bars_updated is not None:
+                    try:
+                        self._on_daily_bars_updated(sym)
+                    except Exception:
+                        pass
+
+    def _get_warm_cached_quote(
+        self, sym: str, subscribe_if_cold: bool = False
+    ) -> Optional[Dict[str, Any]]:
+        """Returns live quote from memory cache only if fresh within TTL, optionally registering atomic subscriber."""
         if not self.enable_live_fetch:
             return None
         now = time.monotonic()
@@ -378,28 +560,23 @@ class LiveInferenceProvider:
             cached = self._live_quote_cache.get(sym)
             if cached is not None and (now - cached[0]) < self._QUOTE_TTL_SECONDS:
                 return cached[1]
-            if now < self._failed_yf_until.get(f"q:{sym}", 0.0):
-                return cached[1] if cached is not None else None
-
-        quote = self.market_loader.fetch_live_quote(sym)
-        with self._lock:
-            if (
-                quote is not None
-                and not quote.get("_future_observation_rejected")
-                and quote.get("price", 0.0) > 0.0
+            if subscribe_if_cold and (
+                sym in self._inflight_quote_fetch or now >= self._failed_yf_until.get(f"q:{sym}", 0.0)
             ):
-                self._live_quote_cache[sym] = (now, quote)
-                return quote
-            self._failed_yf_until[f"q:{sym}"] = time.monotonic() + 60.0
-            return cached[1] if cached is not None else None
+                self._quote_refresh_subscribers.add(sym)
+        return None
 
-    def refresh_tickers_if_needed(self, tickers: List[str]) -> int:
+    def refresh_tickers_if_needed(
+        self, tickers: List[str], stop_event: Optional[Any] = None
+    ) -> int:
         """Proactively refreshes stale Parquet partitions and quote caches for active symbols."""
         if not self.enable_live_fetch:
             return 0
         updated = 0
         seen = set()
         for raw_sym in tickers:
+            if self._stopping_event.is_set() or (stop_event is not None and stop_event.is_set()):
+                break
             sym = raw_sym.upper().strip()
             if not sym or sym in seen:
                 continue
@@ -408,6 +585,13 @@ class LiveInferenceProvider:
             before_len = len(before_df) if before_df is not None else 0
             before_last = str(before_df.index[-1]) if before_df is not None and len(before_df) > 0 else ""
             self._maybe_refresh_daily(sym)
+            if self._stopping_event.is_set() or (stop_event is not None and stop_event.is_set()):
+                after_df = self._load_disk_daily(sym)
+                if after_df is not None and (
+                    len(after_df) != before_len or (len(after_df) > 0 and str(after_df.index[-1]) != before_last)
+                ):
+                    updated += 1
+                break
             after_df = self._load_disk_daily(sym)
             if after_df is not None and (
                 len(after_df) != before_len or (len(after_df) > 0 and str(after_df.index[-1]) != before_last)
@@ -416,25 +600,13 @@ class LiveInferenceProvider:
             self._fetch_live_quote_cached(sym)
         return updated
 
-    def _load_cached_daily_with_quote_ts(
+    def _apply_live_quote_overlay(
         self,
-        ticker: str,
-        allow_refresh: bool = True,
+        df: pd.DataFrame,
+        live_q: Optional[Dict[str, Any]],
         require_quote_ts: bool = False,
-    ) -> Tuple[Optional[pd.DataFrame], Optional[int]]:
-        """Loads daily Parquet for ticker and returns (df, overlaid_live_quote_timestamp_ms)."""
-        sym = ticker.upper()
-        if allow_refresh and self.enable_live_fetch:
-            self._maybe_refresh_daily(sym)
-
-        df = self._load_disk_daily(sym)
-        if df is None or len(df) == 0:
-            return None, None
-
-        if not self.enable_live_fetch or not allow_refresh:
-            return df, None
-
-        live_q = self._fetch_live_quote_cached(sym)
+    ) -> Tuple[pd.DataFrame, Optional[int]]:
+        """Applies verified live-quote overlay onto daily DataFrame without network I/O."""
         if (
             live_q is None
             or live_q.get("_future_observation_rejected")
@@ -545,6 +717,214 @@ class LiveInferenceProvider:
         except Exception as e:
             logger.debug(f"Live quote overlay skipped: {e}")
         return df, None
+
+    def _load_cached_daily_with_quote_ts(
+        self,
+        ticker: str,
+        allow_refresh: bool = True,
+        require_quote_ts: bool = False,
+    ) -> Tuple[Optional[pd.DataFrame], Optional[int]]:
+        """Loads daily Parquet for ticker and returns (df, overlaid_live_quote_timestamp_ms)."""
+        sym = ticker.upper()
+        if allow_refresh and self.enable_live_fetch:
+            self._maybe_refresh_daily(sym)
+
+        df = self._load_disk_daily(sym)
+        if df is None or len(df) == 0:
+            return None, None
+
+        if not self.enable_live_fetch or not allow_refresh:
+            return df, None
+
+        live_q = self._fetch_live_quote_cached(sym)
+        return self._apply_live_quote_overlay(df, live_q, require_quote_ts=require_quote_ts)
+
+    def _load_symbol_daily_pair(
+        self,
+        sym: str,
+        *,
+        prefer_cached: bool = False,
+        on_stale: Optional[Callable[[str, str], None]] = None,
+        allow_missing_sync: bool = True,
+    ) -> Tuple[Optional[pd.DataFrame], Optional[int]]:
+        """Loads (df, quote_ts_ms) using warm disk/quote SWR when requested without blocking."""
+        if not prefer_cached or not self.enable_live_fetch:
+            return self._load_cached_daily_with_quote_ts(sym)
+
+        served_stat_sig = self._parquet_stat_sig(sym)
+        df_disk = self._load_disk_daily(sym)
+        if df_disk is not None and len(df_disk) > 0:
+            warm_q = self._get_warm_cached_quote(sym, subscribe_if_cold=True)
+            df_out, overlaid_q_ms = self._apply_live_quote_overlay(
+                df_disk, warm_q, require_quote_ts=False
+            )
+            now_stat_sig = self._parquet_stat_sig(sym)
+            if served_stat_sig != now_stat_sig and self._on_daily_bars_updated is not None:
+                try:
+                    self._on_daily_bars_updated(sym)
+                except Exception:
+                    pass
+            if on_stale is not None and self.is_symbol_stale(
+                sym, "1d", served_stat_sig=served_stat_sig
+            ):
+                on_stale(sym, "1d")
+            return df_out, overlaid_q_ms
+
+        if not allow_missing_sync:
+            if on_stale is not None:
+                on_stale(sym, "1d")
+            return None, None
+        return self._load_cached_daily_with_quote_ts(sym)
+
+    def is_symbol_stale(
+        self,
+        ticker: str,
+        interval: str = "1d",
+        served_stat_sig: Optional[Tuple[int, int, int, int]] = None,
+    ) -> bool:
+        """Returns True without performing network I/O when symbol daily/intraday/quote cache needs background refresh."""
+        if not self.enable_live_fetch:
+            return False
+        sym = ticker.upper().strip()
+        if not sym:
+            return False
+        iv = (interval or "1d").lower()
+        now_mono = time.monotonic()
+
+        if iv in ("1h", "4h"):
+            with self._lock:
+                if now_mono < self._failed_yf_until.get(f"ih:{sym}:{iv}", 0.0):
+                    return False
+                cached_ih = self._intraday_cache.get((sym, iv))
+            return cached_ih is None or (now_mono - cached_ih[0]) >= self._INTRADAY_TTL_SECONDS
+
+        if served_stat_sig is not None and self._parquet_stat_sig(sym) != served_stat_sig:
+            return True
+
+        with self._lock:
+            daily_blocked = (
+                now_mono < self._failed_yf_until.get(sym, 0.0)
+                or (now_mono - self._daily_refresh_attempted.get(sym, 0.0)) < self._DAILY_REFRESH_COOLDOWN_SECONDS
+                or sym in self._inflight_daily_refresh
+            )
+            quote_blocked = (
+                now_mono < self._failed_yf_until.get(f"q:{sym}", 0.0)
+                or sym in self._inflight_quote_fetch
+            )
+            q_cached = self._live_quote_cache.get(sym)
+        needs_quote = (not quote_blocked) and (
+            q_cached is None or (now_mono - q_cached[0]) >= self._QUOTE_TTL_SECONDS
+        )
+        if not daily_blocked:
+            df_disk = self._load_disk_daily(sym)
+            if df_disk is None or len(df_disk) == 0:
+                return True
+            last_dt = pd.Timestamp(df_disk.index[-1]).normalize()
+            expected_latest = self.market_loader._latest_expected_trading_date()
+            _, disk_complete, disk_sched_close = self._daily_bar_status_ms(df_disk)
+            now_ms = int(time.time() * 1000)
+            if last_dt < expected_latest or (
+                not disk_complete and disk_sched_close is not None and now_ms >= disk_sched_close
+            ):
+                return True
+        return needs_quote
+
+    def _parquet_stat_sig(self, sym: str) -> Optional[Tuple[int, int, int, int]]:
+        pq_path = self.market_loader.daily_dir / f"{sym}.parquet"
+        if not pq_path.exists():
+            return None
+        try:
+            st = pq_path.stat()
+            return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def refresh_symbol_for_stream(self, sym: str, interval: str = "1d", count: int = 90) -> Dict[str, Any]:
+        """Refreshes stale daily/intraday bars and live quote in worker thread for background push."""
+        ticker = sym.upper().strip()
+        iv = (interval or "1d").lower()
+        if not ticker or not self.enable_live_fetch:
+            return {"ticker": ticker, "interval": iv, "bars_updated": False, "quote": None}
+
+        if iv in ("1h", "4h"):
+            with self._lock:
+                prev_ih = self._intraday_cache.get((ticker, iv))
+                prev_req = self._intraday_requested_counts.get((ticker, iv), 0)
+                eff_count = max(count, len(prev_ih[1]) if prev_ih is not None else 0, prev_req)
+            bars = self._fetch_intraday_cached(ticker, iv, eff_count, force_refresh=True)
+            bars_updated = bool(bars) and (prev_ih is None or bars != prev_ih[1])
+            return {
+                "ticker": ticker,
+                "interval": iv,
+                "bars_updated": bars_updated,
+                "quote": self._get_warm_cached_quote(ticker),
+            }
+
+        before_stat = self._parquet_stat_sig(ticker)
+        before_mono = time.monotonic()
+        with self._lock:
+            before_entry = self._live_quote_cache.get(ticker)
+            before_q_ts = before_entry[0] if before_entry is not None else None
+            before_was_usable = bool(
+                before_entry is not None and (before_mono - before_entry[0]) < self._QUOTE_TTL_SECONDS
+            )
+            before_quote = before_entry[1] if before_entry is not None else None
+
+        def _fetch_quote_safe() -> Optional[Dict[str, Any]]:
+            try:
+                return self._fetch_live_quote_cached(ticker, allow_stale_fallback=False)
+            except Exception as e:
+                logger.debug(f"Live quote fetch failed during background refresh for {ticker}: {e}")
+                return None
+
+        # Run daily Parquet delta check and live quote fetch concurrently to halve background refresh latency
+        quote_fut = self._submit_quote_fetch(_fetch_quote_safe)
+        try:
+            self._maybe_refresh_daily(ticker)
+        finally:
+            if quote_fut is not None:
+                try:
+                    quote_fut.result(timeout=8.0)
+                except (TimeoutError, FutureCancelledError) as exc:
+                    if isinstance(exc, TimeoutError):
+                        quote_fut.cancel()
+                        with self._lock:
+                            cur_q = self._live_quote_cache.get(ticker)
+                            if (
+                                not self._closing
+                                and not self._stopping_event.is_set()
+                                and (cur_q is None or (time.monotonic() - cur_q[0]) >= self._QUOTE_TTL_SECONDS)
+                            ):
+                                self._quote_refresh_subscribers.add(ticker)
+                    logger.debug(f"Live quote fetch did not complete before stream deadline for {ticker}")
+        after_stat = self._parquet_stat_sig(ticker)
+        disk_changed = after_stat is not None and after_stat != before_stat
+        quote: Optional[Dict[str, Any]] = None
+        quote_changed = False
+        now_done = time.monotonic()
+        with self._lock:
+            after_entry = self._live_quote_cache.get(ticker)
+            if (
+                after_entry is not None
+                and (now_done - after_entry[0]) < self._QUOTE_TTL_SECONDS
+                and float(after_entry[1].get("price", 0.0)) > 0.0
+            ):
+                quote = after_entry[1]
+                after_q_ts = after_entry[0]
+                if not before_was_usable or after_q_ts != before_q_ts:
+                    if not before_was_usable or before_quote is None:
+                        quote_changed = True
+                    else:
+                        quote_changed = any(
+                            quote.get(k) != before_quote.get(k)
+                            for k in ("price", "open", "high", "low", "volume", "date", "observation_timestamp_ms")
+                        )
+        return {
+            "ticker": ticker,
+            "interval": "1d",
+            "bars_updated": bool(disk_changed or quote_changed),
+            "quote": quote,
+        }
 
     def _load_cached_daily(self, ticker: str, allow_refresh: bool = True) -> Optional[pd.DataFrame]:
         """Loads daily Parquet for ticker, optionally refreshing stale partitions and overlaying live quote."""
@@ -678,13 +1058,36 @@ class LiveInferenceProvider:
             h.update(val_bytes)
         return h.hexdigest()
 
-    def get_macro_regime(self) -> Dict[str, Any]:
+    def get_macro_regime(
+        self,
+        *,
+        prefer_cached: bool = False,
+        on_stale: Optional[Callable[[str, str], None]] = None,
+        allow_network_fallback: bool = True,
+    ) -> Dict[str, Any]:
         """Runs cached causal forward-filtered Gaussian HMM on SPY benchmark."""
         if self.regime_hmm is None:
             return self._unavailable_regime_payload(with_hmm_meta=False)
 
         try:
-            df_spy = self._load_cached_daily("SPY")
+            df_spy: Optional[pd.DataFrame] = None
+            if prefer_cached:
+                served_sig = self._parquet_stat_sig("SPY")
+                df_disk_spy = self._load_disk_daily("SPY")
+                if df_disk_spy is not None and len(df_disk_spy) >= 30:
+                    if self.enable_live_fetch:
+                        warm_spy_q = self._get_warm_cached_quote("SPY", subscribe_if_cold=False)
+                        df_spy, _ = self._apply_live_quote_overlay(
+                            df_disk_spy, warm_spy_q, require_quote_ts=False
+                        )
+                        if on_stale is not None and self.is_symbol_stale(
+                            "SPY", "1d", served_stat_sig=served_sig
+                        ):
+                            on_stale("SPY", "1d")
+                    else:
+                        df_spy = df_disk_spy
+            if df_spy is None and allow_network_fallback:
+                df_spy = self._load_cached_daily("SPY")
             if df_spy is None or len(df_spy) < 30:
                 return self._unavailable_regime_payload(with_hmm_meta=True)
 
@@ -722,26 +1125,7 @@ class LiveInferenceProvider:
         rank = float(np.sum(vals <= last))
         return round(float(np.clip(2.0 * (rank - 1.0) / max(len(vals) - 1.0, 1.0) - 1.0, -1.0, 1.0)), 2)
 
-    def get_latest_quote(self, ticker: str) -> Dict[str, Any]:
-        """Returns the latest live quote or last recorded bar from the lakehouse."""
-        ticker = ticker.upper()
-        if self.enable_live_fetch:
-            self._maybe_refresh_daily(ticker)
-            live_q = self._fetch_live_quote_cached(ticker)
-            if live_q is not None and float(live_q.get("price", 0.0)) > 0.0:
-                return live_q
-
-        df = self._load_disk_daily(ticker)
-        if df is None or len(df) == 0:
-            return {
-                "ticker": ticker,
-                "price": 0.0,
-                "change": 0.0,
-                "change_pct": 0.0,
-                "volume": 0,
-                "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-                "timestamp_ms": int(time.time() * 1000),
-            }
+    def _disk_fallback_quote(self, ticker: str, df: pd.DataFrame) -> Dict[str, Any]:
         close_p = float(df["close"].iloc[-1])
         prev_c = float(df["close"].iloc[-2]) if len(df) >= 2 else float(df["open"].iloc[-1])
         chg = round(close_p - prev_c, 2)
@@ -765,11 +1149,79 @@ class LiveInferenceProvider:
             quote_fb["observation_timestamp_ms"] = eff_obs_ms
         return quote_fb
 
-    def get_signal(self, ticker: str, regime: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def get_latest_quote(
+        self,
+        ticker: str,
+        *,
+        prefer_cached: bool = False,
+        on_stale: Optional[Callable[[str, str], None]] = None,
+    ) -> Dict[str, Any]:
+        """Returns the latest live quote or last recorded bar from the lakehouse."""
+        ticker = ticker.upper()
+        if prefer_cached and self.enable_live_fetch:
+            warm_q = self._get_warm_cached_quote(ticker, subscribe_if_cold=False)
+            if warm_q is not None and float(warm_q.get("price", 0.0)) > 0.0:
+                if on_stale is not None and self.is_symbol_stale(ticker, "1d"):
+                    on_stale(ticker, "1d")
+                return warm_q
+            served_sig = self._parquet_stat_sig(ticker)
+            df_disk = self._load_disk_daily(ticker)
+            if df_disk is not None and len(df_disk) > 0:
+                if on_stale is not None and self.is_symbol_stale(
+                    ticker, "1d", served_stat_sig=served_sig
+                ):
+                    on_stale(ticker, "1d")
+                return self._disk_fallback_quote(ticker, df_disk)
+
+        if self.enable_live_fetch:
+            live_q = self._fetch_live_quote_cached(ticker)
+            if live_q is not None and float(live_q.get("price", 0.0)) > 0.0:
+                selected_q = live_q
+                is_expired_fallback = False
+                with self._lock:
+                    cached_entry = self._live_quote_cache.get(ticker)
+                    now_q = time.monotonic()
+                    if cached_entry is not None and (now_q - cached_entry[0]) < self._QUOTE_TTL_SECONDS:
+                        if float(cached_entry[1].get("price", 0.0)) > 0.0:
+                            selected_q = cached_entry[1]
+                        else:
+                            is_expired_fallback = True
+                    else:
+                        is_expired_fallback = True
+                if is_expired_fallback:
+                    self._maybe_refresh_daily(ticker)
+                return selected_q
+            self._maybe_refresh_daily(ticker)
+
+        df = self._load_disk_daily(ticker)
+        if df is None or len(df) == 0:
+            return {
+                "ticker": ticker,
+                "price": 0.0,
+                "change": 0.0,
+                "change_pct": 0.0,
+                "volume": 0,
+                "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                "timestamp_ms": int(time.time() * 1000),
+            }
+        return self._disk_fallback_quote(ticker, df)
+
+    def get_signal(
+        self,
+        ticker: str,
+        regime: Optional[Dict[str, Any]] = None,
+        *,
+        prefer_cached: bool = False,
+        on_stale: Optional[Callable[[str, str], None]] = None,
+    ) -> Dict[str, Any]:
         """Extracts trailing microstructure/residual features, runs LightGBM inference, and computes Kelly sizing."""
         ticker = ticker.upper()
         caller_supplied_regime = regime is not None
-        regime = regime or self.get_macro_regime()
+        regime = regime or (
+            self.get_macro_regime(prefer_cached=True, on_stale=on_stale)
+            if prefer_cached
+            else self.get_macro_regime()
+        )
         raw_kappa = regime.get("kappa")
         regime_state = str(regime.get("current_state", "UNAVAILABLE"))
         regime_idx = int(regime.get("state_index", -1))
@@ -788,7 +1240,9 @@ class LiveInferenceProvider:
             try:
                 # Refresh/quote mandatory SPY benchmark before target so active-session regularMarketTime stays <= target
                 if ticker != "SPY":
-                    pre_spy_pair = self._load_cached_daily_with_quote_ts("SPY")
+                    pre_spy_pair = self._load_symbol_daily_pair(
+                        "SPY", prefer_cached=prefer_cached, on_stale=on_stale
+                    )
             except Exception as e:
                 logger.error(f"Error loading benchmark data for {ticker}: {e}")
                 return build_qare_signal_frame(
@@ -818,12 +1272,19 @@ class LiveInferenceProvider:
                 )
             if sector_etf not in (ticker, "SPY"):
                 try:
-                    pre_sec_pair = self._load_cached_daily_with_quote_ts(sector_etf)
+                    pre_sec_pair = self._load_symbol_daily_pair(
+                        sector_etf,
+                        prefer_cached=prefer_cached,
+                        on_stale=on_stale,
+                        allow_missing_sync=not prefer_cached,
+                    )
                 except Exception as sec_e:
                     logger.debug(f"Sector ETF {sector_etf} preload failed; falling back to SPY: {sec_e}")
                     pre_sec_pair = (None, None)
 
-        df, overlaid_q_ms = self._load_cached_daily_with_quote_ts(ticker)
+        df, overlaid_q_ms = self._load_symbol_daily_pair(
+            ticker, prefer_cached=prefer_cached, on_stale=on_stale
+        )
         if df is None or len(df) == 0:
             return build_qare_signal_frame(
                 ticker=ticker,
@@ -914,7 +1375,9 @@ class LiveInferenceProvider:
             elif pre_spy_pair is not None:
                 df_spy_raw, spy_q_ms = pre_spy_pair
             else:
-                df_spy_raw, spy_q_ms = self._load_cached_daily_with_quote_ts("SPY")
+                df_spy_raw, spy_q_ms = self._load_symbol_daily_pair(
+                    "SPY", prefer_cached=prefer_cached, on_stale=on_stale
+                )
 
             if sector_etf == ticker:
                 df_sec_raw, sec_q_ms = df, overlaid_q_ms
@@ -923,7 +1386,12 @@ class LiveInferenceProvider:
             elif pre_sec_pair is not None:
                 df_sec_raw, sec_q_ms = pre_sec_pair
             else:
-                df_sec_raw, sec_q_ms = self._load_cached_daily_with_quote_ts(sector_etf)
+                df_sec_raw, sec_q_ms = self._load_symbol_daily_pair(
+                    sector_etf,
+                    prefer_cached=prefer_cached,
+                    on_stale=on_stale,
+                    allow_missing_sync=not prefer_cached,
+                )
 
             def _df_obs_sig(d_opt: Optional[pd.DataFrame], q_ms: Optional[int]) -> Tuple[int, str, str, int, bool, int, bool, bool]:
                 if d_opt is None or len(d_opt) == 0:
@@ -2243,29 +2711,124 @@ class LiveInferenceProvider:
             self._peer_graph_cache[ticker] = (now_mono, res)
         return res
 
-    def get_historical_prices(
-        self, ticker: str, count: int = 30, interval: str = "1d"
-    ) -> List[Dict[str, Any]]:
-        """Loads latest daily or intraday OHLCV bars from live/lakehouse storage (most recent first)."""
-        ticker = ticker.upper()
-        iv = (interval or "1d").lower()
-        if iv in ("1h", "4h") and self.enable_live_fetch and time.monotonic() >= self._failed_yf_until.get(f"ih:{ticker}", 0.0):
-            cache_key = (ticker, iv)
+    def _fetch_intraday_cached(
+        self,
+        ticker: str,
+        iv: str,
+        count: int,
+        *,
+        prefer_cached: bool = False,
+        on_stale: Optional[Callable[[str, str], None]] = None,
+        force_refresh: bool = False,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Fetches intraday bars with TTL cache, single-flight dedup, and optional stale-while-revalidate."""
+        if not self.enable_live_fetch:
+            return None
+        cache_key = (ticker, iv)
+        deadline = time.monotonic() + 8.0
+        for _attempt in range(4):
+            if _attempt > 0 and time.monotonic() >= deadline:
+                break
             now = time.monotonic()
+            inflight_wait: Optional[threading.Event] = None
+            leader_ev: Optional[threading.Event] = None
+            stale_hit: Optional[List[Dict[str, Any]]] = None
+            fetch_count = count
+
+            entry_commit_gen = 0
             with self._lock:
+                blocked = now < self._failed_yf_until.get(f"ih:{ticker}:{iv}", 0.0)
                 cached = self._intraday_cache.get(cache_key)
-                if cached is not None and (now - cached[0]) < self._INTRADAY_TTL_SECONDS:
-                    return cached[1][:count]
-            bars = self.market_loader.fetch_intraday_bars(ticker, interval=iv, count=count)
-            if bars:
+                prev_req_count = self._intraday_requested_counts.get(cache_key, 0)
+                if cached is not None and (len(cached[1]) >= count or prev_req_count >= count):
+                    is_fresh = (now - cached[0]) < self._INTRADAY_TTL_SECONDS
+                    if not force_refresh and (is_fresh or blocked):
+                        return cached[1][:count]
+                    if prefer_cached and not force_refresh:
+                        stale_hit = cached[1][:count]
+                if stale_hit is None:
+                    if blocked:
+                        if force_refresh:
+                            return None
+                        return cached[1][:count] if cached is not None else None
+                    inflight_wait = self._inflight_intraday_fetch.get(cache_key)
+                    if inflight_wait is None:
+                        leader_ev = threading.Event()
+                        self._inflight_intraday_fetch[cache_key] = leader_ev
+                        pending_max = self._intraday_pending_max_count.pop(cache_key, 0)
+                        fetch_count = max(count, prev_req_count, pending_max)
+                    else:
+                        entry_commit_gen = self._intraday_commit_gen.get(cache_key, 0)
+                        self._intraday_pending_max_count[cache_key] = max(
+                            self._intraday_pending_max_count.get(cache_key, 0), count
+                        )
+
+            if stale_hit is not None:
+                if on_stale is not None:
+                    on_stale(ticker, iv)
+                return stale_hit
+
+            if inflight_wait is not None:
+                completed_in_wait = inflight_wait.wait(timeout=7.0)
                 with self._lock:
-                    self._intraday_cache[cache_key] = (now, bars)
-                return bars
+                    cur_commit_gen = self._intraday_commit_gen.get(cache_key, 0)
+                    refreshed_c = self._intraday_cache.get(cache_key)
+                    refreshed_req = self._intraday_requested_counts.get(cache_key, 0)
+                    has_new_commit = cur_commit_gen > entry_commit_gen
+                    if not has_new_commit:
+                        if not completed_in_wait and force_refresh:
+                            self._intraday_refresh_subscribers.add(cache_key)
+                        if force_refresh:
+                            return None
+                        if refreshed_c is not None and (len(refreshed_c[1]) >= count or refreshed_req >= count):
+                            return refreshed_c[1][:count]
+                        continue
+                    if refreshed_c is not None and (len(refreshed_c[1]) >= count or refreshed_req >= count):
+                        return refreshed_c[1][:count]
+                continue
 
-        df, overlaid_q_ms = self._load_cached_daily_with_quote_ts(ticker)
-        if df is None or len(df) == 0:
-            return []
+            assert leader_ev is not None
+            notify_late_intraday = False
+            try:
+                bars = self.market_loader.fetch_intraday_bars(ticker, interval=iv, count=fetch_count)
+                done_mono = time.monotonic()
+                with self._lock:
+                    if bars:
+                        prev_bars = cached[1] if cached is not None else None
+                        bars_changed = prev_bars is None or bars != prev_bars
+                        self._intraday_cache[cache_key] = (done_mono, bars)
+                        self._intraday_requested_counts[cache_key] = fetch_count
+                        self._intraday_commit_gen[cache_key] = self._intraday_commit_gen.get(cache_key, 0) + 1
+                        self._failed_yf_until.pop(f"ih:{ticker}:{iv}", None)
+                        if cache_key in self._intraday_refresh_subscribers:
+                            self._intraday_refresh_subscribers.discard(cache_key)
+                            notify_late_intraday = bars_changed
+                        return bars[:count]
+                    self._intraday_refresh_subscribers.discard(cache_key)
+                    self._failed_yf_until[f"ih:{ticker}:{iv}"] = done_mono + 60.0
+                    prev_cached = self._intraday_cache.get(cache_key)
+                    if not force_refresh and prev_cached is not None:
+                        return prev_cached[1][:count]
+                    return None
+            finally:
+                with self._lock:
+                    if self._inflight_intraday_fetch.get(cache_key) is leader_ev:
+                        self._inflight_intraday_fetch.pop(cache_key, None)
+                leader_ev.set()
+                if notify_late_intraday and self._on_intraday_bars_updated is not None:
+                    try:
+                        self._on_intraday_bars_updated(ticker, iv)
+                    except Exception:
+                        pass
+        return None
 
+    def _build_daily_historical_records(
+        self,
+        df: pd.DataFrame,
+        overlaid_q_ms: Optional[int],
+        count: int,
+    ) -> List[Dict[str, Any]]:
+        """Formats trailing daily OHLCV DataFrame rows (most recent first) with verified observation timestamp."""
         df_slice = df.tail(count + 1)
         records: List[Dict[str, Any]] = []
 
@@ -2304,6 +2867,40 @@ class LiveInferenceProvider:
             records[-1]["observation_timestamp_ms"] = latest_obs_ms
 
         return records[::-1]
+
+    def get_historical_prices(
+        self,
+        ticker: str,
+        count: int = 30,
+        interval: str = "1d",
+        *,
+        prefer_cached: bool = False,
+        on_stale: Optional[Callable[[str, str], None]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Loads latest daily or intraday OHLCV bars from live/lakehouse storage (most recent first)."""
+        ticker = ticker.upper()
+        iv = (interval or "1d").lower()
+        if iv in ("1h", "4h"):
+            bars = self._fetch_intraday_cached(
+                ticker,
+                iv,
+                count,
+                prefer_cached=prefer_cached,
+                on_stale=on_stale,
+            )
+            if bars:
+                return bars
+
+        df, overlaid_q_ms = self._load_symbol_daily_pair(
+            ticker,
+            prefer_cached=prefer_cached,
+            on_stale=on_stale,
+            allow_missing_sync=True,
+        )
+        if df is None or len(df) == 0:
+            return []
+
+        return self._build_daily_historical_records(df, overlaid_q_ms, count)
 
     @staticmethod
     def _parse_iso_utc_us(raw_ts: Any) -> Optional[int]:

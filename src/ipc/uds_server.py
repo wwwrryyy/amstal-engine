@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Set
 
@@ -134,8 +135,34 @@ class JsonRpcUdsServer:
         self.tick_provider = tick_provider
         self.financials_provider = financials_provider
         self.active_tickers: Set[str] = set()
+        self._active_order: List[str] = []
+        self.recent_tickers: List[str] = []
+        self._ticker_lock = threading.Lock()
         self.server: Optional[asyncio.AbstractServer] = None
         self.is_running: bool = False
+
+    def _record_active_ticker(self, ticker: str) -> None:
+        sym = ticker.upper().strip()
+        if not sym:
+            return
+        with self._ticker_lock:
+            if sym in self._active_order:
+                self._active_order.remove(sym)
+            elif len(self.active_tickers) >= 64 and self._active_order:
+                evicted = self._active_order.pop(0)
+                self.active_tickers.discard(evicted)
+            self._active_order.append(sym)
+            self.active_tickers.add(sym)
+            if sym in self.recent_tickers:
+                self.recent_tickers.remove(sym)
+            self.recent_tickers.append(sym)
+            if len(self.recent_tickers) > 24:
+                self.recent_tickers = self.recent_tickers[-24:]
+
+    def get_ticker_snapshots(self) -> tuple[List[str], List[str]]:
+        """Returns atomic copies of (recent_tickers, active_tickers)."""
+        with self._ticker_lock:
+            return list(self.recent_tickers), sorted(self.active_tickers)
 
     def process_message(self, raw_json_str: str) -> str:
         """Parses and dispatches a JSON-RPC 2.0 request string synchronously."""
@@ -164,7 +191,7 @@ class JsonRpcUdsServer:
 
         # Method dispatch
         if "ticker" in params and isinstance(params["ticker"], str) and params["ticker"]:
-            self.active_tickers.add(params["ticker"].upper())
+            self._record_active_ticker(params["ticker"])
 
         if method == "ping":
             return json.dumps({
@@ -183,9 +210,9 @@ class JsonRpcUdsServer:
             # Merge client-provided parsed parameters if available
             if "parsed" in params and isinstance(params["parsed"], dict):
                 parsed.update(params["parsed"])
-            ident = str(parsed.get("identifier", "")).upper()
-            if ident and ident not in KNOWN_MNEMONICS and len(self.active_tickers) < 64:
-                self.active_tickers.add(ident)
+            ident = str(parsed.get("identifier", "")).strip().upper()
+            if ident and ident not in KNOWN_MNEMONICS:
+                self._record_active_ticker(ident)
 
             return json.dumps({
                 "jsonrpc": "2.0",
